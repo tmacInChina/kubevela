@@ -1,41 +1,52 @@
 LOCALBIN ?= $(shell pwd)/bin
 $(LOCALBIN):
 	mkdir -p $(LOCALBIN)
-GOLANGCILINT_VERSION ?= 1.60.1
+GOLANGCILINT_VERSION ?= 2.14.0
 GLOBAL_GOLANGCILINT := $(shell which golangci-lint)
 GOBIN_GOLANGCILINT:= $(shell which $(GOBIN)/golangci-lint)
-ENVTEST_K8S_VERSION = 1.31.0
+ENVTEST_K8S_VERSION = 1.37.0
 ENVTEST ?= $(LOCALBIN)/setup-envtest
+# Keep in step with the env-setup action, which installs the same version in CI.
+ENVTEST_VERSION ?= v0.25.2
 
 .PHONY: golangci
 golangci:
-ifeq ($(shell $(GLOBAL_GOLANGCILINT) version --format short), $(GOLANGCILINT_VERSION))
+ifeq ($(shell $(GLOBAL_GOLANGCILINT) version --short), $(GOLANGCILINT_VERSION))
 	@$(OK) golangci-lint is already installed
 GOLANGCILINT=$(GLOBAL_GOLANGCILINT)
-else ifeq ($(shell $(GOBIN_GOLANGCILINT) version --format short), $(GOLANGCILINT_VERSION))
+else ifeq ($(shell $(GOBIN_GOLANGCILINT) version --short), $(GOLANGCILINT_VERSION))
 	@$(OK) golangci-lint is already installed
 GOLANGCILINT=$(GOBIN_GOLANGCILINT)
 else
 	@{ \
 	set -e ;\
 	echo 'installing golangci-lint-$(GOLANGCILINT_VERSION)' ;\
-	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(GOBIN) v$(GOLANGCILINT_VERSION) ;\
+	GOBIN=$(GOBIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v$(GOLANGCILINT_VERSION) ;\
 	echo 'Successfully installed' ;\
 	}
 GOLANGCILINT=$(GOBIN)/golangci-lint
 endif
 
+STATICCHECK_VERSION ?= 0.8.1
+GLOBAL_STATICCHECK := $(shell which staticcheck)
+GOBIN_STATICCHECK := $(shell which $(GOBIN)/staticcheck)
+
+# `staticcheck -version` prints e.g. "staticcheck 2026.2.1 (0.8.1)"; the module version is in parentheses.
 .PHONY: staticchecktool
 staticchecktool:
-ifeq (, $(shell which staticcheck))
+ifeq ($(shell $(GLOBAL_STATICCHECK) -version 2>/dev/null | awk -F'[()]' '{print $$2}'), $(STATICCHECK_VERSION))
+	@$(OK) staticcheck is already installed
+STATICCHECK=$(GLOBAL_STATICCHECK)
+else ifeq ($(shell $(GOBIN_STATICCHECK) -version 2>/dev/null | awk -F'[()]' '{print $$2}'), $(STATICCHECK_VERSION))
+	@$(OK) staticcheck is already installed
+STATICCHECK=$(GOBIN_STATICCHECK)
+else
 	@{ \
 	set -e ;\
-	echo 'installing honnef.co/go/tools/cmd/staticcheck ' ;\
-	go install honnef.co/go/tools/cmd/staticcheck@v0.5.1 ;\
+	echo 'installing staticcheck-$(STATICCHECK_VERSION)' ;\
+	GOBIN=$(GOBIN) go install honnef.co/go/tools/cmd/staticcheck@v$(STATICCHECK_VERSION) ;\
 	}
 STATICCHECK=$(GOBIN)/staticcheck
-else
-STATICCHECK=$(shell which staticcheck)
 endif
 
 .PHONY: goimports
@@ -50,7 +61,7 @@ else
 GOIMPORTS=$(shell which goimports)
 endif
 
-CUE_VERSION ?= v0.9.2
+CUE_VERSION ?= v0.14.1
 .PHONY: installcue
 installcue:
 ifeq (, $(shell which cue))
@@ -95,6 +106,20 @@ HELMDOC=$(shell which readme-generator)
 endif
 
 .PHONY: envtest
-envtest: $(ENVTEST) ## Download envtest-setup locally if necessary.
-$(ENVTEST): $(LOCALBIN)
-	GOBIN=$(LOCALBIN) go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
+envtest: | $(LOCALBIN) ## Install setup-envtest locally unless it is already at ENVTEST_VERSION.
+	@$(ENVTEST) version 2>/dev/null | grep -qx 'setup-envtest version: $(ENVTEST_VERSION)' || \
+		GOBIN=$(LOCALBIN) go install sigs.k8s.io/controller-runtime/tools/setup-envtest@$(ENVTEST_VERSION)
+
+.PHONY: tidy
+tidy:
+	go mod tidy
+
+.PHONY: sync-crds
+PKG_MODULE = github.com/kubevela/pkg # fetch common crds from the pkg repo instead of generating locally
+sync-crds: ## Copy CRD from pinned module version in go.mod
+	@moddir=$$(go mod download -json $(PKG_MODULE) 2>/dev/null | grep '"Dir"' | cut -d'"' -f4); \
+	mkdir -p config/crd/base; \
+	for file in $(COMMON_CRD_FILES); do \
+		src="$$moddir/crds/$$file"; \
+		cp -f "$$src" "config/crd/base/"; \
+	done

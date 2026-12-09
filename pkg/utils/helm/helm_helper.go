@@ -19,6 +19,7 @@ package helm
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/url"
@@ -29,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kubevela/pkg/cache"
 	"github.com/pkg/errors"
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
@@ -48,6 +50,7 @@ import (
 	kyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
 	k8scmdutil "k8s.io/kubectl/pkg/cmd/util"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 
 	"github.com/oam-dev/kubevela/pkg/utils"
@@ -68,7 +71,7 @@ type ChartValues struct {
 
 // Helper provides helper functions for common Helm operations
 type Helper struct {
-	cache *utils.MemoryCacheStore
+	cache cache.Cache[string]
 }
 
 // NewHelper creates a Helper
@@ -79,7 +82,7 @@ func NewHelper() *Helper {
 // NewHelperWithCache creates a Helper with cache usually used by apiserver
 func NewHelperWithCache() *Helper {
 	return &Helper{
-		cache: utils.NewMemoryCacheStore(context.Background()),
+		cache: cache.NewMemoryCacheStore[string](context.Background()),
 	}
 }
 
@@ -212,7 +215,7 @@ func (h *Helper) ListVersions(repoURL string, chartName string, skipCache bool, 
 func (h *Helper) GetIndexInfo(repoURL string, skipCache bool, opts *common.HTTPOption) (*repo.IndexFile, error) {
 	repoURL = utils.Sanitize(repoURL)
 	if h.cache != nil && !skipCache {
-		if i := h.cache.Get(fmt.Sprintf(repoPatten, repoURL)); i != nil {
+		if i, ok := h.cache.Get(fmt.Sprintf(repoPatten, repoURL)); ok && i != nil {
 			return i.(*repo.IndexFile), nil
 		}
 	}
@@ -321,7 +324,7 @@ func (h *Helper) ListChartsFromRepo(repoURL string, skipCache bool, opts *common
 // GetValuesFromChart will extract the parameter from a helm chart
 func (h *Helper) GetValuesFromChart(repoURL string, chartName string, version string, skipCache bool, repoType string, opts *common.HTTPOption) (*ChartValues, error) {
 	if h.cache != nil && !skipCache {
-		if v := h.cache.Get(fmt.Sprintf(valuesPatten, repoURL, chartName, version)); v != nil {
+		if v, ok := h.cache.Get(fmt.Sprintf(valuesPatten, repoURL, chartName, version)); ok && v != nil {
 			return v.(*ChartValues), nil
 		}
 	}
@@ -393,12 +396,36 @@ func (h *Helper) ValidateRepo(ctx context.Context, repo *Repository) (bool, erro
 			cred.Password, _ = userInfo.Password()
 		}
 	}
+	if repo.CAFile != "" {
+		ca, err := decodeRepoCA(repo.CAFile)
+		if err != nil {
+			return false, err
+		}
+		cred.CAFile = ca
+	}
+	if repo.InsecureSkipTLSVerify {
+		cred.InsecureSkipTLSVerify = ptr.To(true)
+	}
 
 	_, err = LoadRepoIndex(ctx, repo.URL, cred)
 	if err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// decodeRepoCA returns the PEM CA bundle in caFile, which is base64-encoded PEM (as the
+// #HelmRepository provider documents it) or plain PEM. Anything else is an error: a CA that is
+// silently dropped would leave the caller believing the repository was verified against it.
+func decodeRepoCA(caFile string) (string, error) {
+	if strings.Contains(caFile, "-----BEGIN") {
+		return caFile, nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(caFile))
+	if err != nil || !strings.Contains(string(decoded), "-----BEGIN") {
+		return "", fmt.Errorf("the helm repository caFile must be a PEM CA bundle, base64-encoded or plain")
+	}
+	return string(decoded), nil
 }
 
 func calculateCacheTimeFromIndex(length int) time.Duration {

@@ -96,12 +96,48 @@ func (c Condition) Validate() error {
 type Style struct {
 	// ColSpan the width of a responsive layout
 	ColSpan int `json:"colSpan"`
+	// Format is how a list of structs is laid out: `table` for one row each.
+	Format string `json:"format,omitempty"`
+	// RowKey names the field that identifies a row of a list: unique, and the
+	// row's title.
+	RowKey string `json:"rowKey,omitempty"`
+	// ItemLabel names the field that titles each item of a list.
+	ItemLabel string `json:"itemLabel,omitempty"`
+	// Placeholder is shown in an empty input.
+	Placeholder string `json:"placeholder,omitempty"`
+	// Advanced puts the parameter behind the Advanced toggle. Once any
+	// parameter of a form sets it, only those that do are hidden.
+	Advanced bool `json:"advanced,omitempty"`
+	// Section names the collapsible section the parameter is shown in.
+	Section string `json:"section,omitempty"`
+	// OptionsFrom names where the parameter's choices are read when the form
+	// opens: configs:<template>, clusters or envs.
+	OptionsFrom string `json:"optionsFrom,omitempty"`
+	// RequiresAddon names the addon the parameter only works with; the
+	// parameter is disabled until that addon is enabled.
+	RequiresAddon string `json:"requiresAddon,omitempty"`
+	// OptionsRequireAddon names, per choice, the addon that choice only works
+	// with; the choice is disabled until that addon is enabled.
+	OptionsRequireAddon map[string]string `json:"optionsRequireAddon,omitempty"`
+	// OptionLabels names, per choice, the label shown for it in place of the
+	// value.
+	OptionLabels map[string]string `json:"optionLabels,omitempty"`
+	// Docs is a page about the parameter, linked as "Learn more".
+	Docs string `json:"docs,omitempty"`
+	// Generate names what the Generate button beside the field makes, in the
+	// browser: password, hex32 or bcrypt.
+	Generate string `json:"generate,omitempty"`
+	// Expression is `never` for a parameter that must be written as a
+	// literal rather than a $( ) expression.
+	Expression string `json:"expression,omitempty"`
 }
 
 // GroupOption define multiple data structure composition options.
 type GroupOption struct {
 	Label string   `json:"label"`
 	Keys  []string `json:"keys"`
+	// Advanced offers the option behind "more", after the common ones.
+	Advanced bool `json:"advanced,omitempty"`
 }
 
 // Validate parameter validate rule
@@ -114,6 +150,9 @@ type Validate struct {
 	Pattern      string      `json:"pattern,omitempty"`
 	Options      []Option    `json:"options,omitempty"`
 	DefaultValue interface{} `json:"defaultValue,omitempty"`
+	// Message is shown when a value fails a constraint other than being
+	// required.
+	Message string `json:"message,omitempty"`
 	// the parameter cannot be changed twice.
 	Immutable bool `json:"immutable"`
 }

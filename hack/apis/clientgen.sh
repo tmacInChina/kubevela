@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-set -e
+set -ex
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
@@ -80,7 +80,7 @@ clientGen() {
   fi
 }
 
-EXPECTED_CONTROLLER_GEN_VERSION=v0.16.5
+EXPECTED_CONTROLLER_GEN_VERSION=v0.22.0
 CONTROLLER_GEN="$(go env GOPATH)"/bin/controller-gen
 
 deepcopyGen() {

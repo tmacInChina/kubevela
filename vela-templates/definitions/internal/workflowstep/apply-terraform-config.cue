@@ -15,6 +15,12 @@ import (
 }
 
 template: {
+	// source is required, but a missing one is unresolved rather than absent, so test both of its forms
+	if parameter.source.hcl == _|_ && parameter.source.remote == _|_ {
+		validateParams: builtin.#Fail & {
+			$params: message: "source is required: set source.hcl, or source.remote with an optional source.path"
+		}
+	}
 	apply: kube.#Apply & {
 		$params: {
 			value: {
@@ -70,6 +76,7 @@ template: {
 			path?: string
 		})
 		// +usage=whether to delete resource
+		// +ui:advanced
 		deleteResource: *true | bool
 		// +usage=the variable in the configuration
 		variable: {...}
@@ -86,8 +93,10 @@ template: {
 		// +usage=region is cloud provider's region. It will override the region in the region field of providerRef
 		region?: string
 		// +usage=the envs for job
+		// +ui:advanced
 		jobEnv?: {...}
 		// +usage=forceDelete will force delete Configuration no matter which state it is or whether it has provisioned some resources
+		// +ui:advanced
 		forceDelete: *false | bool
 	}
 }

@@ -12,14 +12,18 @@ template: {
 	#PatchParams: {
 		// +usage=Specify the name of the target container, if not set, use the component name
 		containerName: *"" | string
+		// +ui:advanced
 		addCapabilities?: [...string]
 		allowPrivilegeEscalation: *false | bool
+		// +ui:advanced
 		dropCapabilities?: [...string]
+		// +ui:advanced
 		privileged:             *false | bool
 		readOnlyRootFilesystem: *false | bool
 		runAsNonRoot:           *true | bool
 		runAsUser?:             int
-		runAsGroup?:            int
+		// +ui:advanced
+		runAsGroup?: int
 	}
 
 	PatchContainer: {
@@ -90,7 +94,8 @@ template: {
 		}
 	}
 
-	parameter: #PatchParams | close({
+	// with no fields set, the single-container form applies
+	parameter: *#PatchParams | close({
 		// +usage=Specify the container image for multiple containers
 		containers: [...#PatchParams]
 	})

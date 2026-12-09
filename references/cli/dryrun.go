@@ -25,7 +25,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	wfv1alpha1 "github.com/kubevela/workflow/api/v1alpha1"
+	wfTypesv1alpha1 "github.com/kubevela/pkg/apis/oam/v1alpha1"
+	"github.com/kubevela/pkg/util/singleton"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 
@@ -45,6 +46,7 @@ import (
 	oamutil "github.com/oam-dev/kubevela/pkg/oam/util"
 	"github.com/oam-dev/kubevela/pkg/utils"
 	"github.com/oam-dev/kubevela/pkg/utils/common"
+	"github.com/oam-dev/kubevela/pkg/utils/kubeconfig"
 	cmdutil "github.com/oam-dev/kubevela/pkg/utils/util"
 	"github.com/oam-dev/kubevela/pkg/workflow/step"
 )
@@ -123,7 +125,7 @@ vela dry-run -f app.yaml -f policy.yaml -f workflow.yaml
 
 	cmd.Flags().StringSliceVarP(&o.ApplicationFiles, "file", "f", []string{"app.yaml"}, "application related file names")
 	cmd.Flags().StringVarP(&o.DefinitionFile, "definition", "d", "", "specify a definition file or directory, it will only be used in dry-run rather than applied to K8s cluster")
-	cmd.Flags().BoolVar(&o.OfflineMode, "offline", false, "Run `dry-run` in offline / local mode, all validation steps will be skipped")
+	cmd.Flags().BoolVar(&o.OfflineMode, "offline", false, "Run `dry-run` in offline / local mode, all validation steps will be skipped. Without a usable kubeconfig, what a source or template reads with vela/kube comes from the objects given with -d")
 	cmd.Flags().BoolVar(&o.MergeStandaloneFiles, "merge", false, "Merge standalone files to produce dry-run results")
 	cmd.Flags().StringVarP(&o.DefinitionNamespace, "definition-namespace", "x", "", "Specify which namespace the definition locates. (default \"vela-system\")")
 	addNamespaceAndEnvArg(cmd)
@@ -150,6 +152,9 @@ func DryRunApplication(cmdOption *DryRunCmdOptions, c common.Args, namespace str
 		// We will load a fake client with all the objects present in the definitions file preloaded
 		objs = includeBuiltinWorkflowStepDefinition(objs)
 		newClient, err = c.GetFakeClient(objs)
+		if err == nil {
+			useOfflineClientWithoutKubeconfig(newClient)
+		}
 	} else {
 		// Load an actual client here
 		newClient, err = c.GetClient()
@@ -183,7 +188,8 @@ func DryRunApplication(cmdOption *DryRunCmdOptions, c common.Args, namespace str
 	}
 
 	if app.Namespace != "" && namespace != "" && app.Namespace != namespace {
-		return buff, errors.WithMessage(fmt.Errorf("error: conflicting namespace found in file and flag %s doesn't match with namespace %s ", namespace, app.Namespace), "The namespace must be unique")
+		// Overwrite application namespace with flag-provided namespace (change replicated from upstream PR #6855)
+		app.Namespace = namespace
 	}
 
 	switch {
@@ -202,6 +208,17 @@ func DryRunApplication(cmdOption *DryRunCmdOptions, c common.Args, namespace str
 		return buff, err
 	}
 	return buff, nil
+}
+
+// useOfflineClientWithoutKubeconfig points the shared client that CUE
+// providers read with (vela/kube in a source or template) at the offline
+// client, so those reads see the objects given with -d. It does so only when
+// no kubeconfig is usable: the shared client is otherwise built on
+// controller-runtime's GetConfigOrDie, which exits the process.
+func useOfflineClientWithoutKubeconfig(c client.Client) {
+	if kubeconfig.Check() != nil {
+		singleton.KubeClient.Set(c)
+	}
 }
 
 func readObj(path string) (*unstructured.Unstructured, error) {
@@ -251,7 +268,7 @@ func ReadDefinitionsFromFile(path string, io cmdutil.IOStreams) ([]*unstructured
 			io.Errorf("failed to walk dir %s: %v", path, err)
 			return nil
 		}
-		if e.IsDir() {
+		if e.IsDir() || utils.IsCUETestFile(path) {
 			return nil
 		}
 		fileType := filepath.Ext(e.Name())
@@ -294,7 +311,7 @@ func readApplicationFromFile(filename string) (*corev1beta1.Application, error) 
 func readApplicationFromFiles(cmdOption *DryRunCmdOptions, buff *bytes.Buffer) (*corev1beta1.Application, error) {
 	var app *corev1beta1.Application
 	var policies []*v1alpha1.Policy
-	var wf *wfv1alpha1.Workflow
+	var wf *wfTypesv1alpha1.Workflow
 	policyNameMap := make(map[string]struct{})
 
 	for _, filename := range cmdOption.ApplicationFiles {
@@ -341,7 +358,7 @@ func readApplicationFromFiles(cmdOption *DryRunCmdOptions, buff *bytes.Buffer) (
 				if wf != nil {
 					return nil, errors.New("more than one external workflow provided")
 				}
-				wf = new(wfv1alpha1.Workflow)
+				wf = new(wfTypesv1alpha1.Workflow)
 				err = json.Unmarshal(jsonFileContent, wf)
 				if err != nil {
 					return nil, err
@@ -391,8 +408,8 @@ func readApplicationFromFiles(cmdOption *DryRunCmdOptions, buff *bytes.Buffer) (
 	return app, nil
 }
 
-func getPolicyNameFromWorkflow(wf *wfv1alpha1.Workflow, policyNameMap map[string]struct{}) error {
-	checkPolicy := func(wfsb wfv1alpha1.WorkflowStepBase, policyNameMap map[string]struct{}) error {
+func getPolicyNameFromWorkflow(wf *wfTypesv1alpha1.Workflow, policyNameMap map[string]struct{}) error {
+	checkPolicy := func(wfsb wfTypesv1alpha1.WorkflowStepBase, policyNameMap map[string]struct{}) error {
 		workflowStepSpec := &step.DeployWorkflowStepSpec{}
 		if err := utils.StrictUnmarshal(wfsb.Properties.Raw, workflowStepSpec); err != nil {
 			return err

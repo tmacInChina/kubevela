@@ -69,9 +69,10 @@ template: {
 
 	value: {
 		if len(outputs.endpoints) > 0 {
-			endpoint: outputs.endpoints[0].endpoint
-			_portStr: strconv.FormatInt(endpoint.port, 10)
-			url:      "\(parameter.protocal)://\(endpoint.host):\(_portStr)"
+			endpoints: outputs.endpoints
+			endpoint:  outputs.endpoints[0].endpoint
+			_portStr:  strconv.FormatInt(endpoint.port, 10)
+			url:       "\(parameter.protocal)://\(endpoint.host):\(_portStr)"
 		}
 	}
 
@@ -85,10 +86,12 @@ template: {
 		// +usage=Filter the port of the endpoints
 		port?: int
 		// +usage=Filter the port name of the endpoints
+		// +ui:advanced
 		portName?: string
 		// +usage=Filter the endpoint that are only outer
 		outer?: bool
 		// +usage=The protocal of endpoint url
+		// +ui:advanced
 		protocal: *"http" | "https"
 	}
 }

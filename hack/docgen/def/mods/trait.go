@@ -26,6 +26,7 @@ import (
 	"github.com/kubevela/pkg/util/singleton"
 
 	"github.com/oam-dev/kubevela/apis/types"
+	"github.com/oam-dev/kubevela/pkg/oam"
 	"github.com/oam-dev/kubevela/pkg/utils/common"
 	"github.com/oam-dev/kubevela/references/docgen"
 )
@@ -47,7 +48,7 @@ title: Built-in Trait Type
 
 This documentation will walk through all the built-in trait types sorted alphabetically.
 
-` + fmt.Sprintf("> It was generated automatically by [scripts](../../contributor/cli-ref-doc), please don't update manually, last updated at %s.\n\n", time.Now().Format(time.RFC3339))
+` + fmt.Sprintf("> It was generated automatically by [scripts](../../contributor/cli-ref-doc.md), please don't update manually, last updated at %s.\n\n", time.Now().Format(time.RFC3339))
 
 // CustomTraitHeaderZH .
 var CustomTraitHeaderZH = `---
@@ -56,7 +57,7 @@ title: 内置运维特征列表
 
 本文档将**按字典序**展示所有内置运维特征的参数列表。
 
-` + fmt.Sprintf("> 本文档由[脚本](../../contributor/cli-ref-doc)自动生成，请勿手动修改，上次更新于 %s。\n\n", time.Now().Format(time.RFC3339))
+` + fmt.Sprintf("> 本文档由[脚本](../../contributor/cli-ref-doc.md)自动生成，请勿手动修改，上次更新于 %s。\n\n", time.Now().Format(time.RFC3339))
 
 // TraitDef generate trait def reference doc
 func TraitDef(ctx context.Context, c common.Args, opt Options) {
@@ -70,7 +71,7 @@ func TraitDef(ctx context.Context, c common.Args, opt Options) {
 			if capability.Type != types.TypeTrait || capability.Category != types.CUECategory {
 				return false
 			}
-			if capability.Labels != nil && (capability.Labels[types.LabelDefinitionDeprecated] == "true") {
+			if capability.Labels != nil && (oam.LifecycleOf(capability.Labels, nil).Deprecated) {
 				return false
 			}
 			// only print capability which contained in cue def
@@ -108,20 +109,22 @@ func TraitDef(ctx context.Context, c common.Args, opt Options) {
 		// Generate to default path depends on language
 		if opt.Location == "" || opt.Location == "en" {
 			ref.I18N = &docgen.En
-			if err := ref.GenerateReferenceDocs(ctx, c, TraitDefRefPath); err != nil {
+			path := opt.SiteBase() + "/docs/end-user/traits/references.md"
+			if err := ref.GenerateReferenceDocs(ctx, c, path); err != nil {
 				fmt.Println(err)
 				os.Exit(1)
 			}
-			fmt.Printf("trait reference docs (%s) successfully generated in %s \n", ref.I18N.Language(), TraitDefRefPath)
+			fmt.Printf("trait reference docs (%s) successfully generated in %s \n", ref.I18N.Language(), path)
 		}
 		if opt.Location == "" || opt.Location == "zh" {
 			ref.I18N = &docgen.Zh
 			ref.CustomDocHeader = CustomTraitHeaderZH
-			if err := ref.GenerateReferenceDocs(ctx, c, TraitDefRefPathZh); err != nil {
+			path := opt.SiteBase() + "/i18n/zh/docusaurus-plugin-content-docs/current/end-user/traits/references.md"
+			if err := ref.GenerateReferenceDocs(ctx, c, path); err != nil {
 				fmt.Println(err)
 				os.Exit(1)
 			}
-			fmt.Printf("trait reference docs (%s) successfully generated in %s \n", ref.I18N.Language(), TraitDefRefPathZh)
+			fmt.Printf("trait reference docs (%s) successfully generated in %s \n", ref.I18N.Language(), path)
 		}
 	}
 }

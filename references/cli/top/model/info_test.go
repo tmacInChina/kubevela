@@ -17,6 +17,7 @@ limitations under the License.
 package model
 
 import (
+	"context"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -46,9 +47,17 @@ func TestInfo_GOLangVersion(t *testing.T) {
 	assert.Contains(t, GOLangVersion(), "go")
 }
 
+func TestInfo_K8SVersion_NilConfig(t *testing.T) {
+	assert.Equal(t, Unknown, K8SVersion(nil))
+}
+
+func TestInfo_ComponentRatios_NoClients(t *testing.T) {
+	assert.Equal(t, naRatios, componentRatios(context.Background(), nil, nil, VelaCoreAppName))
+}
+
 var _ = Describe("test info", func() {
 	It("running app num", func() {
-		Expect(ApplicationRunningNum(cfg)).To(Equal("1/1"))
+		Expect(ApplicationRunningNum(context.Background(), k8sClient)).To(Equal("1/1"))
 	})
 
 	It("test kubernetes version", func() {

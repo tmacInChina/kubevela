@@ -51,20 +51,21 @@ template: {
 		if parameter.hostPath != _|_ for v in parameter.hostPath {
 			{
 				name: "hostpath-" + v.name
-				path: v.path
+				hostPath: {
+					path: v.path
+					type: v.type
+				}
 			}
 		},
 	]
 
 	volumeMountsList: [
-		if parameter.pvc != _|_ for v in parameter.pvc {
-			if v.volumeMode == "Filesystem" {
-				{
-					name:      "pvc-" + v.name
-					mountPath: v.mountPath
-					if v.subPath != _|_ {
-						subPath: v.subPath
-					}
+		if parameter.pvc != _|_ for v in parameter.pvc if v.volumeMode == "Filesystem" {
+			{
+				name:      "pvc-" + v.name
+				mountPath: v.mountPath
+				if v.subPath != _|_ {
+					subPath: v.subPath
 				}
 			}
 		},
@@ -75,6 +76,9 @@ template: {
 				if v.subPath != _|_ {
 					subPath: v.subPath
 				}
+				if v.readOnly {
+					readOnly: true
+				}
 			}
 		},
 		if parameter.secret != _|_ for v in parameter.secret if v.mountPath != _|_ {
@@ -83,6 +87,9 @@ template: {
 				mountPath: v.mountPath
 				if v.subPath != _|_ {
 					subPath: v.subPath
+				}
+				if v.readOnly {
+					readOnly: true
 				}
 			}
 		},
@@ -173,6 +180,7 @@ template: {
 
 		containers: [{
 			// +patchKey=name
+			// +patchStrategy=retainKeys
 			env: envList
 			// +patchKey=name
 			volumeDevices: volumeDevicesList
@@ -217,7 +225,7 @@ template: {
 							dataSource: v.dataSource
 						}
 						if v.selector != _|_ {
-							dataSource: v.selector
+							selector: v.selector
 						}
 					}
 				}
@@ -258,11 +266,14 @@ template: {
 	parameter: {
 		// +usage=Declare pvc type storage
 		pvc?: [...{
-			name:        string
-			mountOnly:   *false | bool
-			mountPath:   string
-			subPath?:    string
-			volumeMode:  *"Filesystem" | string
+			name:      string
+			mountOnly: *false | bool
+			mountPath: string
+			// +ui:advanced
+			subPath?: string
+			// +ui:advanced
+			volumeMode: *"Filesystem" | string
+			// +ui:advanced
 			volumeName?: string
 			accessModes: *["ReadWriteOnce"] | [...string]
 			storageClassName?: string
@@ -270,23 +281,26 @@ template: {
 				requests: storage: =~"^([1-9][0-9]{0,63})(E|P|T|G|M|K|Ei|Pi|Ti|Gi|Mi|Ki)$"
 				limits?: storage:  =~"^([1-9][0-9]{0,63})(E|P|T|G|M|K|Ei|Pi|Ti|Gi|Mi|Ki)$"
 			}
+			// +ui:advanced
 			dataSourceRef?: {
 				name:     string
 				kind:     string
 				apiGroup: string
 			}
+			// +ui:advanced
 			dataSource?: {
 				name:     string
 				kind:     string
 				apiGroup: string
 			}
+			// +ui:advanced
 			selector?: {
 				matchLabels?: [string]: string
-				matchExpressions?: {
-					key: string
-					values: [...string]
+				matchExpressions?: [...{
+					key:      string
 					operator: string
-				}
+					values?: [...string]
+				}]
 			}
 		}]
 
@@ -302,11 +316,15 @@ template: {
 				envName:      string
 				configMapKey: string
 			}]
-			mountPath?:  string
-			subPath?:    string
+			mountPath?: string
+			// +ui:advanced
+			subPath?: string
+			// +ui:advanced
 			defaultMode: *420 | int
-			readOnly:    *false | bool
+			// +ui:advanced
+			readOnly: *false | bool
 			data?: {...}
+			// +ui:advanced
 			items?: [...{
 				key:  string
 				path: string
@@ -326,12 +344,16 @@ template: {
 				envName:   string
 				secretKey: string
 			}]
-			mountPath:   string
-			subPath?:    string
+			mountPath: string
+			// +ui:advanced
+			subPath?: string
+			// +ui:advanced
 			defaultMode: *420 | int
-			readOnly:    *false | bool
+			// +ui:advanced
+			readOnly: *false | bool
 			stringData?: {...}
 			data?: {...}
+			// +ui:advanced
 			items?: [...{
 				key:  string
 				path: string

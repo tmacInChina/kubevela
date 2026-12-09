@@ -18,7 +18,10 @@ package application
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/hashicorp/go-version"
 	"github.com/kubevela/pkg/util/k8s"
@@ -35,6 +38,7 @@ import (
 
 	"github.com/kubevela/pkg/util/compression"
 
+	wfTypesv1alpha1 "github.com/kubevela/pkg/apis/oam/v1alpha1"
 	"github.com/kubevela/pkg/controller/sharding"
 	monitorContext "github.com/kubevela/pkg/monitor/context"
 	workflowv1alpha1 "github.com/kubevela/workflow/api/v1alpha1"
@@ -43,13 +47,16 @@ import (
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/pkg/appfile"
+	"github.com/oam-dev/kubevela/pkg/appkeeper"
 	"github.com/oam-dev/kubevela/pkg/cache"
 	"github.com/oam-dev/kubevela/pkg/component"
+	common2 "github.com/oam-dev/kubevela/pkg/controller/common"
 	"github.com/oam-dev/kubevela/pkg/controller/utils"
 	"github.com/oam-dev/kubevela/pkg/features"
 	"github.com/oam-dev/kubevela/pkg/monitor/metrics"
 	"github.com/oam-dev/kubevela/pkg/oam"
 	"github.com/oam-dev/kubevela/pkg/oam/util"
+	"github.com/oam-dev/kubevela/pkg/sources"
 )
 
 type contextKey int
@@ -108,12 +115,20 @@ func (h *AppHandler) PrepareCurrentAppRevision(ctx context.Context, af *appfile.
 	}
 
 	var needGenerateRevision bool
+	h.listedRevisionNames = nil
 	h.isNewRevision, needGenerateRevision, err = h.currentAppRevIsNew(ctx)
 	if err != nil {
 		return err
 	}
 	if h.isNewRevision && needGenerateRevision {
-		h.currentAppRev.Name, _ = utils.GetAppNextRevision(h.app)
+		// Name it after every existing revision, not just the latest: an app
+		// edited back to an older spec points its latest revision at that older
+		// one, and latest+1 would overwrite a revision that is already there.
+		names, err := h.revisionNames(ctx)
+		if err != nil {
+			return err
+		}
+		h.currentAppRev.Name, _ = utils.NextAppRevision(h.app, names)
 	}
 
 	// MUST pass app revision name to appfile
@@ -123,12 +138,45 @@ func (h *AppHandler) PrepareCurrentAppRevision(ctx context.Context, af *appfile.
 	return nil
 }
 
+// revisionNames returns the names of the app's revisions, reusing the list
+// currentAppRevIsNew made. With revisions disabled none are kept, so there is
+// nothing to list.
+func (h *AppHandler) revisionNames(ctx context.Context) ([]string, error) {
+	if h.listedRevisionNames != nil || DisableAllApplicationRevision {
+		return h.listedRevisionNames, nil
+	}
+	revs, err := GetAppRevisions(ctx, h.Client, h.app.Name, h.app.Namespace)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to list app revisions")
+	}
+	names := make([]string, 0, len(revs))
+	for _, rev := range revs {
+		names = append(names, rev.Name)
+	}
+	return names, nil
+}
+
 // gatherRevisionSpec will gather all revision spec without metadata and rendered result.
 // the gathered Revision spec will be enough to calculate the hash and compare with the old revision
 func (h *AppHandler) gatherRevisionSpec(af *appfile.Appfile) (*v1beta1.ApplicationRevision, string, error) {
 	copiedApp := h.app.DeepCopy()
 	// We better to remove all object status in the appRevision
 	copiedApp.Status = common.AppStatus{}
+
+	// Normalize component properties (RawExtension) to ensure consistent JSON encoding
+	// This prevents spurious revision creation due to JSON field order/formatting differences
+	for i := range copiedApp.Spec.Components {
+		if copiedApp.Spec.Components[i].Properties != nil && copiedApp.Spec.Components[i].Properties.Raw != nil {
+			// Decode and re-encode to normalize JSON
+			var obj map[string]interface{}
+			if err := json.Unmarshal(copiedApp.Spec.Components[i].Properties.Raw, &obj); err == nil {
+				if normalized, err := json.Marshal(obj); err == nil {
+					copiedApp.Spec.Components[i].Properties.Raw = normalized
+				}
+			}
+		}
+	}
+
 	appRev := &v1beta1.ApplicationRevision{
 		Spec: v1beta1.ApplicationRevisionSpec{
 			ApplicationRevisionCompressibleFields: v1beta1.ApplicationRevisionCompressibleFields{
@@ -138,10 +186,22 @@ func (h *AppHandler) gatherRevisionSpec(af *appfile.Appfile) (*v1beta1.Applicati
 				TraitDefinitions:        make(map[string]*v1beta1.TraitDefinition),
 				PolicyDefinitions:       make(map[string]v1beta1.PolicyDefinition),
 				WorkflowStepDefinitions: make(map[string]*v1beta1.WorkflowStepDefinition),
+				SourceDefinitions:       make(map[string]*v1beta1.SourceDefinition),
 				Policies:                make(map[string]v1alpha1.Policy),
 			},
 		},
 	}
+
+	// If af is nil, skip gathering definitions from appfile
+	// This can happen in tests that only need to test the JSON normalization behavior
+	if af == nil {
+		hash, err := ComputeAppRevisionHash(appRev)
+		if err != nil {
+			return nil, "", errors.Wrapf(err, "failed to compute hash for application revision")
+		}
+		return appRev, hash, nil
+	}
+
 	for _, w := range af.ParsedComponents {
 		if w == nil {
 			continue
@@ -175,6 +235,10 @@ func (h *AppHandler) gatherRevisionSpec(af *appfile.Appfile) (*v1beta1.Applicati
 			pd := p.FullTemplate.PolicyDefinition.DeepCopy()
 			pd.Status = v1beta1.PolicyDefinitionStatus{}
 			appRev.Spec.PolicyDefinitions[p.FullTemplate.PolicyDefinition.Name] = *pd
+			// Each pinned revision also goes under its reference, as components do.
+			if strings.Contains(p.Reference, "@") {
+				appRev.Spec.PolicyDefinitions[p.Reference] = *pd.DeepCopy()
+			}
 		}
 	}
 	for name, def := range af.RelatedComponentDefinitions {
@@ -186,11 +250,36 @@ func (h *AppHandler) gatherRevisionSpec(af *appfile.Appfile) (*v1beta1.Applicati
 	for name, def := range af.RelatedWorkflowStepDefinitions {
 		appRev.Spec.WorkflowStepDefinitions[name] = def.DeepCopy()
 	}
+	for name, def := range af.RelatedSourceDefinitions {
+		appRev.Spec.SourceDefinitions[name] = def.DeepCopy()
+	}
 	for name, po := range af.ExternalPolicies {
 		appRev.Spec.Policies[name] = *po
 	}
+
+	// Add Application-scoped PolicyDefinitions that were resolved and applied
+	// These are stored in the ApplicationRevision (like ComponentDefinitions)
+	if h.applicationScopedPolicyDefs != nil {
+		for name, pd := range h.applicationScopedPolicyDefs {
+			pdCopy := pd.DeepCopy()
+			pdCopy.Status = v1beta1.PolicyDefinitionStatus{} // Clear status
+			appRev.Spec.PolicyDefinitions[name] = *pdCopy
+		}
+	}
+
+	// Add policy version metadata for observability
+	if len(h.policyVersions) > 0 {
+		appRev.Spec.PolicyVersions = make(map[string]v1beta1.PolicyVersionMetadata)
+		for name, versionInfo := range h.policyVersions {
+			appRev.Spec.PolicyVersions[name] = versionInfo
+		}
+		klog.V(common2.LogDebug).InfoS("Stored PolicyVersions in ApplicationRevision", "count", len(h.policyVersions), "policies", h.policyVersions)
+	} else {
+		klog.V(common2.LogDebug).InfoS("No PolicyVersions to store in ApplicationRevision", "policyVersionsNil", h.policyVersions == nil, "count", len(h.policyVersions))
+	}
+
 	var err error
-	if appRev.Spec.ReferredObjects, err = component.ConvertUnstructuredsToReferredObjects(af.ReferredObjects); err != nil {
+	if appRev.Spec.ReferredObjects, err = component.ConvertUnstructuredsToReferredObjects(appfile.ReferredObjectsForRevision(h.app, af.ReferredObjects)); err != nil {
 		return nil, "", errors.Wrapf(err, "failed to marshal referred object")
 	}
 	appRev.Spec.Workflow = af.ExternalWorkflow
@@ -232,6 +321,7 @@ func ComputeAppRevisionHash(appRevision *v1beta1.ApplicationRevision) (string, e
 		ScopeDefinitionHash        map[string]string
 		PolicyDefinitionHash       map[string]string
 		WorkflowStepDefinitionHash map[string]string
+		SourceDefinitionHash       map[string]string
 		PolicyHash                 map[string]string
 		WorkflowHash               string
 		ReferredObjectsHash        string
@@ -242,6 +332,7 @@ func ComputeAppRevisionHash(appRevision *v1beta1.ApplicationRevision) (string, e
 		ScopeDefinitionHash:        make(map[string]string),
 		PolicyDefinitionHash:       make(map[string]string),
 		WorkflowStepDefinitionHash: make(map[string]string),
+		SourceDefinitionHash:       make(map[string]string),
 		PolicyHash:                 make(map[string]string),
 	}
 	var err error
@@ -289,6 +380,14 @@ func ComputeAppRevisionHash(appRevision *v1beta1.ApplicationRevision) (string, e
 		}
 		revHash.WorkflowStepDefinitionHash[key] = hash
 	}
+	for key, sd := range appRevision.Spec.SourceDefinitions {
+		s := sd
+		hash, err := utils.ComputeSpecHash(&s.Spec)
+		if err != nil {
+			return "", err
+		}
+		revHash.SourceDefinitionHash[key] = hash
+	}
 	for key, po := range appRevision.Spec.Policies {
 		hash, err := utils.ComputeSpecHash(po.Properties)
 		if err != nil {
@@ -323,17 +422,22 @@ func (h *AppHandler) currentAppRevIsNew(ctx context.Context) (bool, bool, error)
 	if h.latestAppRev != nil && oam.GetPublishVersion(h.app) != oam.GetPublishVersion(h.latestAppRev) {
 		isLatestRev = false
 	}
+	if h.policyUpdatesAdopted {
+		isLatestRev = false
+	}
 
 	// diff the latest revision first
 	if isLatestRev {
 		appSpec := h.currentAppRev.Spec.Application.Spec
 		traitDef := h.currentAppRev.Spec.TraitDefinitions
 		workflowStepDef := h.currentAppRev.Spec.WorkflowStepDefinitions
+		sourceDef := h.currentAppRev.Spec.SourceDefinitions
 		h.currentAppRev = h.latestAppRev.DeepCopy()
 		h.currentRevHash = h.app.Status.LatestRevision.RevisionHash
 		h.currentAppRev.Spec.Application.Spec = appSpec
 		h.currentAppRev.Spec.TraitDefinitions = traitDef
 		h.currentAppRev.Spec.WorkflowStepDefinitions = workflowStepDef
+		h.currentAppRev.Spec.SourceDefinitions = sourceDef
 		return false, false, nil
 	}
 
@@ -342,12 +446,18 @@ func (h *AppHandler) currentAppRevIsNew(ctx context.Context) (bool, bool, error)
 		klog.ErrorS(err, "Failed to list app revision", "appName", h.app.Name)
 		return false, false, errors.Wrap(err, "failed to list app revision")
 	}
+	h.listedRevisionNames = make([]string, 0, len(revs))
+	for _, rev := range revs {
+		h.listedRevisionNames = append(h.listedRevisionNames, rev.Name)
+	}
 
 	for _, _rev := range revs {
 		rev := _rev.DeepCopy()
-		if rev.GetLabels()[oam.LabelAppRevisionHash] == h.currentRevHash &&
-			DeepEqualRevision(rev, h.currentAppRev) &&
-			oam.GetPublishVersion(rev) == oam.GetPublishVersion(h.app) {
+		hashMatches := rev.GetLabels()[oam.LabelAppRevisionHash] == h.currentRevHash
+		deepEqual := DeepEqualRevision(rev, h.currentAppRev)
+		publishVersionMatches := oam.GetPublishVersion(rev) == oam.GetPublishVersion(h.app)
+
+		if hashMatches && deepEqual && publishVersionMatches {
 			// we set currentAppRev to existRevision
 			h.currentAppRev = rev
 			return true, false, nil
@@ -370,21 +480,41 @@ func DeepEqualRevision(old, new *v1beta1.ApplicationRevision) bool {
 	if len(oldTraitDefinitions) != len(newTraitDefinitions) {
 		return false
 	}
+	oldSourceDefinitions := old.Spec.SourceDefinitions
+	newSourceDefinitions := new.Spec.SourceDefinitions
+	if len(oldSourceDefinitions) != len(newSourceDefinitions) {
+		return false
+	}
 	if len(old.Spec.ComponentDefinitions) != len(new.Spec.ComponentDefinitions) {
 		return false
 	}
 	for key, wd := range new.Spec.WorkloadDefinitions {
-		if !apiequality.Semantic.DeepEqual(old.Spec.WorkloadDefinitions[key].Spec, wd.Spec) {
+		oldWd, exists := old.Spec.WorkloadDefinitions[key]
+		if !exists || !apiequality.Semantic.DeepEqual(oldWd.Spec, wd.Spec) {
 			return false
 		}
 	}
 	for key, cd := range new.Spec.ComponentDefinitions {
-		if !apiequality.Semantic.DeepEqual(old.Spec.ComponentDefinitions[key].Spec, cd.Spec) {
+		oldCd, exists := old.Spec.ComponentDefinitions[key]
+		if !exists || !apiequality.Semantic.DeepEqual(oldCd.Spec, cd.Spec) {
 			return false
 		}
 	}
 	for key, td := range newTraitDefinitions {
-		if !apiequality.Semantic.DeepEqual(oldTraitDefinitions[key].Spec, td.Spec) {
+		oldTd, exists := oldTraitDefinitions[key]
+		if !exists || !apiequality.Semantic.DeepEqual(oldTd.Spec, td.Spec) {
+			return false
+		}
+	}
+	for key, sd := range newSourceDefinitions {
+		oldSd, exists := oldSourceDefinitions[key]
+		if !exists {
+			return false
+		}
+		if (oldSd == nil) != (sd == nil) {
+			return false
+		}
+		if oldSd != nil && !apiequality.Semantic.DeepEqual(oldSd.Spec, sd.Spec) {
 			return false
 		}
 	}
@@ -395,7 +525,7 @@ func deepEqualPolicy(old, new v1alpha1.Policy) bool {
 	return old.Type == new.Type && apiequality.Semantic.DeepEqual(old.Properties, new.Properties)
 }
 
-func deepEqualWorkflow(old, new workflowv1alpha1.Workflow) bool {
+func deepEqualWorkflow(old, new wfTypesv1alpha1.Workflow) bool {
 	return apiequality.Semantic.DeepEqual(old.Steps, new.Steps)
 }
 
@@ -452,6 +582,12 @@ func (h *AppHandler) FinalizeAndApplyAppRevision(ctx context.Context) error {
 	}
 	appRev := h.currentAppRev
 	appRev.Namespace = h.app.Namespace
+	// A held revision runs while the author's later edits wait, so it keeps the generation it
+	// recorded, or none: that is how the policy render tells those edits from what it holds.
+	generation, recordGeneration := strconv.FormatInt(h.app.Generation, 10), true
+	if h.heldByGlobalPolicy != nil {
+		generation, recordGeneration = h.heldByGlobalPolicy.GetAnnotations()[oam.AnnotationAppGeneration]
+	}
 	appRev.SetGroupVersionKind(v1beta1.ApplicationRevisionGroupVersionKind)
 	// pass application's annotations & labels to app revision
 	appRev.SetAnnotations(h.app.GetAnnotations())
@@ -461,6 +597,9 @@ func (h *AppHandler) FinalizeAndApplyAppRevision(ctx context.Context) error {
 		oam.LabelAppName:         h.app.GetName(),
 		oam.LabelAppRevisionHash: h.currentRevHash,
 	})
+	if recordGeneration {
+		util.AddAnnotations(appRev, map[string]string{oam.AnnotationAppGeneration: generation})
+	}
 	// ApplicationRevision must use Application as ctrl-owner
 	appRev.SetOwnerReferences([]metav1.OwnerReference{{
 		APIVersion: v1beta1.SchemeGroupVersion.String(),
@@ -506,6 +645,7 @@ func (h *AppHandler) UpdateAppLatestRevisionStatus(ctx context.Context, patchSta
 		// skip update if app revision is not changed
 		return nil
 	}
+
 	if ctx, ok := ctx.(monitorContext.Context); ok {
 		subCtx := ctx.Fork("update-apprev-status", monitorContext.DurationMetric(func(v float64) {
 			metrics.AppReconcileStageDurationHistogram.WithLabelValues("update-apprev-status").Observe(v)
@@ -519,13 +659,62 @@ func (h *AppHandler) UpdateAppLatestRevisionStatus(ctx context.Context, patchSta
 		Revision:     int64(revNum),
 		RevisionHash: h.currentRevHash,
 	}
+
+	// Save the spec before patchStatus - the merge patch operation refreshes the entire app from API server
+	// This would lose any in-memory policy modifications to app.Spec
+	savedSpec := h.app.Spec.DeepCopy()
+
 	if err := patchStatus(ctx, h.app, common.ApplicationRendering); err != nil {
 		klog.InfoS("Failed to update the latest appConfig revision to status", "application", klog.KObj(h.app),
 			"latest revision", revName, "err", err)
 		return err
 	}
-	klog.InfoS("Successfully update application latest revision status", "application", klog.KObj(h.app),
+
+	// Restore the spec after patchStatus to preserve policy modifications
+	h.app.Spec = *savedSpec
+
+	klog.V(common2.LogDebug).InfoS("Successfully update application latest revision status", "application", klog.KObj(h.app),
 		"latest revision", revName)
+
+	return nil
+}
+
+// KeepRevisionTracker moves the current revision's ResourceTracker to the app's generation
+// when the spec changed and was put back before a reconcile. Without a publishVersion the
+// current tracker is the one recorded at the app's generation. The revision did not change,
+// so the workflow does not run again and nothing records the resources at the new generation:
+// the revision's tracker would read as outdated, and GC would delete everything it records.
+// vela workflow rollback moves a tracker to the app's generation the same way.
+func (h *AppHandler) KeepRevisionTracker(ctx context.Context) error {
+	if DisableAllApplicationRevision || h.heldByGlobalPolicy != nil || h.currentAppRev == nil ||
+		oam.GetPublishVersion(h.app) != "" || len(h.resourceKeeper.GetAppliedResources()) > 0 {
+		return nil
+	}
+	_, current, history, _, err := appkeeper.ListApplicationResourceTrackers(ctx, h.Client, h.app)
+	if err != nil || current != nil || len(history) == 0 {
+		return err
+	}
+	// Only the newest tracker, and only when it is this revision's: an older one, or one
+	// a publishVersion named, belongs to a revision the app has moved on from.
+	newest := history[len(history)-1]
+	if newest.GetDeletionTimestamp() != nil || oam.GetPublishVersion(newest) != "" ||
+		newest.GetLabels()[oam.LabelAppRevision] != h.currentAppRev.Name ||
+		newest.Spec.ApplicationGeneration > h.app.Generation {
+		return nil
+	}
+	patch := client.MergeFrom(newest.DeepCopy())
+	newest.Spec.ApplicationGeneration = h.app.Generation
+	if err := h.Client.Patch(ctx, newest, patch); err != nil {
+		return errors.Wrapf(err, "failed to move resource tracker %s to generation %d", newest.Name, h.app.Generation)
+	}
+	// The keeper's list can come from a cache that has not seen the patch yet.
+	keeper, err := appkeeper.NewWithCurrent(ctx, h.Client, h.app, newest)
+	if err != nil {
+		return errors.Wrapf(err, "failed to create resourceKeeper")
+	}
+	h.resourceKeeper = keeper
+	klog.InfoS("Moved the revision's resource tracker to the application's generation", "application", klog.KObj(h.app),
+		"resourcetracker", newest.Name, "revision", h.currentAppRev.Name, "generation", h.app.Generation)
 	return nil
 }
 
@@ -543,7 +732,7 @@ func (h *AppHandler) UpdateApplicationRevisionStatus(ctx context.Context, appRev
 		if err := h.Client.Get(ctx, ktypes.NamespacedName{Namespace: wfStatus.ContextBackend.Namespace, Name: wfStatus.ContextBackend.Name}, &cm); err != nil {
 			klog.Error(err, "[UpdateApplicationRevisionStatus] failed to load the context values", "ApplicationRevision", appRev.Name)
 		}
-		appRev.Status.WorkflowContext = cm.Data
+		appRev.Status.WorkflowContext = withoutPinnedSources(cm.Data)
 	}
 
 	if err := h.Client.Status().Update(ctx, appRev); err != nil {
@@ -582,4 +771,19 @@ func GetSortedAppRevisions(ctx context.Context, cli client.Client, appName strin
 		return ir < ij
 	})
 	return revs, nil
+}
+
+// withoutPinnedSources is a workflow context without the sources its run pinned, which hold
+// for that run only and may hold values read from Secrets.
+func withoutPinnedSources(data map[string]string) map[string]string {
+	if _, ok := data[sources.PinnedSourcesKey]; !ok {
+		return data
+	}
+	out := make(map[string]string, len(data))
+	for k, v := range data {
+		if k != sources.PinnedSourcesKey {
+			out[k] = v
+		}
+	}
+	return out
 }

@@ -37,6 +37,9 @@ template: {
 			if parameter["readinessProbe"] != _|_ {
 				readinessProbe: parameter.readinessProbe
 			}
+			if parameter["ports"] != _|_ {
+				ports: parameter.ports
+			}
 		}]
 	}
 	parameter: {
@@ -93,6 +96,18 @@ template: {
 
 		// +usage=Instructions for assessing whether the container is in a suitable state to serve traffic.
 		readinessProbe?: #HealthProbe
+
+		// +usage=Specify the ports of the sidecar container
+		ports?: [...{
+			// +usage=The port that the container exposes
+			containerPort: int & >0 & <=65535
+			// +usage=The protocol for the port
+			protocol: *"TCP" | "UDP" | "SCTP"
+			// +usage=The name for the port
+			name?: string
+			// +usage=The host port to map to the container port
+			hostPort?: int & >0 & <=65535
+		}]
 	}
 
 	#HealthProbe: {
@@ -122,18 +137,23 @@ template: {
 		}
 
 		// +usage=Number of seconds after the container is started before the first probe is initiated.
+		// +ui:advanced
 		initialDelaySeconds: *0 | int
 
 		// +usage=How often, in seconds, to execute the probe.
+		// +ui:advanced
 		periodSeconds: *10 | int
 
 		// +usage=Number of seconds after which the probe times out.
+		// +ui:advanced
 		timeoutSeconds: *1 | int
 
 		// +usage=Minimum consecutive successes for the probe to be considered successful after having failed.
+		// +ui:advanced
 		successThreshold: *1 | int
 
 		// +usage=Number of consecutive failures required to determine the container is not alive (liveness probe) or not ready (readiness probe).
+		// +ui:advanced
 		failureThreshold: *3 | int
 	}
 }

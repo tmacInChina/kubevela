@@ -1,3 +1,5 @@
+import "list"
+
 command: {
 	type: "trait"
 	annotations: {}
@@ -15,8 +17,10 @@ template: {
 		// +usage=Specify the args to use in the target container, if set, it will override existing args
 		args: *null | [...string]
 		// +usage=Specify the args to add in the target container, existing args will be kept, cannot be used with `args`
+		// +ui:advanced
 		addArgs: *null | [...string]
 		// +usage=Specify the existing args to delete in the target container, cannot be used with `args`
+		// +ui:advanced
 		delArgs: *null | [...string]
 	}
 	PatchContainer: {
@@ -64,7 +68,7 @@ template: {
 			}
 
 			// +patchStrategy=replace
-			args: [for a in _args if _delArgs[a] == _|_ {a}] + [for a in _addArgs if _delArgs[a] == _|_ && _argsMap[a] == _|_ {a}]
+			args: list.Concat([[for a in _args if _delArgs[a] == _|_ {a}], [for a in _addArgs if _delArgs[a] == _|_ && _argsMap[a] == _|_ {a}]])
 		}
 	}
 	// +patchStrategy=open

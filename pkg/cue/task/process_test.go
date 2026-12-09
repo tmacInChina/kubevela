@@ -17,12 +17,14 @@ limitations under the License.
 package task
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/kubevela/workflow/pkg/cue/model/value"
 
@@ -66,18 +68,56 @@ func TestProcess(t *testing.T) {
 	s := NewMock()
 	defer s.Close()
 
-	taskTemplate := cuecontext.New().CompileString(TaskTemplate)
-	taskTemplate = taskTemplate.FillPath(value.FieldPath(process.ParameterFieldName), map[string]interface{}{
-		"serviceURL": "http://127.0.0.1:8090/api/v1/token?val=test-token",
-	})
-
-	inst, err := Process(taskTemplate)
-	if err != nil {
-		t.Fatal(err)
+	testCases := map[string]struct {
+		template   string
+		parameter  map[string]interface{}
+		wantOutput string
+		wantErr    string
+	}{
+		"success": {
+			template: TaskTemplate,
+			parameter: map[string]interface{}{
+				"serviceURL": "http://127.0.0.1:8090/api/v1/token?val=test-token",
+			},
+			wantOutput: "{\"data\":\"test-token\"}",
+		},
+		"no http in processing": {
+			template: `
+parameter: {
+  serviceURL: string
+}
+processing: {}
+`,
+			parameter: map[string]interface{}{
+				"serviceURL": "http://127.0.0.1:8090/api/v1/token?val=test-token",
+			},
+			wantErr: "there is no http in processing",
+		},
+		"http task fails": {
+			template:  TaskTemplate,
+			parameter: map[string]interface{}{"serviceURL": "http://127.0.0.1:3000"},
+			wantErr:   "fail to exec http task",
+		},
 	}
-	output := inst.LookupPath(value.FieldPath("output"))
-	data, _ := cueJson.Marshal(output)
-	assert.Equal(t, "{\"data\":\"test-token\"}", data)
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			taskTemplate := cuecontext.New().CompileString(tc.template)
+			taskTemplate = taskTemplate.FillPath(value.FieldPath(process.ParameterFieldName), tc.parameter)
+
+			inst, err := Process(context.Background(), taskTemplate)
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+			} else {
+				assert.NoError(t, err)
+				output := inst.LookupPath(value.FieldPath("output"))
+				data, err := cueJson.Marshal(output)
+				assert.NoError(t, err)
+				assert.Equal(t, tc.wantOutput, string(data))
+			}
+		})
+	}
 }
 
 func NewMock() *httptest.Server {
@@ -100,4 +140,25 @@ func NewMock() *httptest.Server {
 	ts.Listener = l
 	ts.Start()
 	return ts
+}
+
+// A render that is cancelled stops its processing request rather than waiting out the timeout.
+func TestProcessStopsWithItsContext(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	v := cuecontext.New().CompileString(fmt.Sprintf(`processing: http: {method: "GET", url: %q, request: timeout: "30s"}`, srv.URL))
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := Process(ctx, v)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 5*time.Second)
 }

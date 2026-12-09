@@ -17,6 +17,7 @@ limitations under the License.
 package addon
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,10 +27,14 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chartutil"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/common"
@@ -69,6 +74,9 @@ var _ = Describe("Test definition check", func() {
 		w := v1beta1.WorkflowStepDefinition{TypeMeta: metav1.TypeMeta{APIVersion: "core.oam.dev/v1beta1", Kind: "WorkflowStepDefinition"}}
 		w.SetName("my-wfstep")
 
+		src := v1beta1.SourceDefinition{TypeMeta: metav1.TypeMeta{APIVersion: "core.oam.dev/v1beta1", Kind: "SourceDefinition"}}
+		src.SetName("my-source")
+
 		var defs []*unstructured.Unstructured
 		cDef, err := util.Object2Unstructured(c)
 		Expect(err).Should(BeNil())
@@ -79,16 +87,20 @@ var _ = Describe("Test definition check", func() {
 		wDef, err := util.Object2Unstructured(w)
 		Expect(err).Should(BeNil())
 		defs = append(defs, wDef)
+		sDef, err := util.Object2Unstructured(src)
+		Expect(err).Should(BeNil())
+		defs = append(defs, sDef)
 
 		addonApp := v1beta1.Application{ObjectMeta: metav1.ObjectMeta{Name: "addon-app", Namespace: velatypes.DefaultKubeVelaNS}}
 		err = passDefInAppAnnotation(defs, &addonApp)
 		Expect(err).Should(BeNil())
 
 		anno := addonApp.GetAnnotations()
-		Expect(len(anno)).Should(BeEquivalentTo(3))
+		Expect(len(anno)).Should(BeEquivalentTo(4))
 		Expect(anno[compDefAnnotation]).Should(BeEquivalentTo("my-comp"))
 		Expect(anno[traitDefAnnotation]).Should(BeEquivalentTo("my-trait"))
 		Expect(anno[workflowStepDefAnnotation]).Should(BeEquivalentTo("my-wfstep"))
+		Expect(anno[sourceDefAnnotation]).Should(BeEquivalentTo("my-source"))
 	})
 
 	It("Test checkAddonHasBeenUsed func", func() {
@@ -112,9 +124,94 @@ var _ = Describe("Test definition check", func() {
 		Expect(yaml.Unmarshal([]byte(testApp4Yaml), &app4)).Should(BeNil())
 		Expect(k8sClient.Create(ctx, &app4)).Should(BeNil())
 
+		app5 := v1beta1.Application{}
+		Expect(yaml.Unmarshal([]byte(testApp5Yaml), &app5)).Should(BeNil())
+		Expect(k8sClient.Create(ctx, &app5)).Should(BeNil())
+
 		usedApps, err := checkAddonHasBeenUsed(ctx, k8sClient, "my-addon", addonApp, cfg)
 		Expect(err).Should(BeNil())
-		Expect(len(usedApps)).Should(BeEquivalentTo(4))
+		Expect(len(usedApps)).Should(BeEquivalentTo(5))
+		Expect(usedApps).Should(ContainElement(HaveField("Name", "app-5")))
+	})
+
+	It("Test checkConflictDefs", func() {
+		const appName = "addon-fluxcd"
+		const otherAppName = "addon-other"
+		isController := true
+
+		// A definition that doesn't exist in the cluster
+		nonExistingDef := &unstructured.Unstructured{}
+		nonExistingDef.SetAPIVersion("core.oam.dev/v1beta1")
+		nonExistingDef.SetKind("ComponentDefinition")
+		nonExistingDef.SetName("non-existing-def")
+		nonExistingDef.SetNamespace(velatypes.DefaultKubeVelaNS)
+
+		// A definition that exists but has no owner
+		defWithNoOwner := &unstructured.Unstructured{}
+		defWithNoOwner.SetAPIVersion("core.oam.dev/v1beta1")
+		defWithNoOwner.SetKind("ComponentDefinition")
+		defWithNoOwner.SetName("def-no-owner")
+		defWithNoOwner.SetNamespace(velatypes.DefaultKubeVelaNS)
+		Expect(k8sClient.Create(ctx, defWithNoOwner)).Should(Succeed())
+		defer func() {
+			Expect(k8sClient.Delete(ctx, defWithNoOwner)).Should(Succeed())
+		}()
+
+		// A definition that is owned by another addon
+		defWithOtherOwner := &unstructured.Unstructured{}
+		defWithOtherOwner.SetAPIVersion("core.oam.dev/v1beta1")
+		defWithOtherOwner.SetKind("ComponentDefinition")
+		defWithOtherOwner.SetName("def-other-owner")
+		defWithOtherOwner.SetNamespace(velatypes.DefaultKubeVelaNS)
+		defWithOtherOwner.SetOwnerReferences([]metav1.OwnerReference{
+			{
+				APIVersion: v1beta1.SchemeGroupVersion.String(),
+				Kind:       v1beta1.ApplicationKind,
+				Name:       otherAppName,
+				Controller: &isController,
+				UID:        "test-uid-other",
+			},
+		})
+		Expect(k8sClient.Create(ctx, defWithOtherOwner)).Should(Succeed())
+		defer func() {
+			Expect(k8sClient.Delete(ctx, defWithOtherOwner)).Should(Succeed())
+		}()
+
+		// A definition that is owned by the same addon
+		defWithSameOwner := &unstructured.Unstructured{}
+		defWithSameOwner.SetAPIVersion("core.oam.dev/v1beta1")
+		defWithSameOwner.SetKind("ComponentDefinition")
+		defWithSameOwner.SetName("def-same-owner")
+		defWithSameOwner.SetNamespace(velatypes.DefaultKubeVelaNS)
+		defWithSameOwner.SetOwnerReferences([]metav1.OwnerReference{
+			{
+				APIVersion: v1beta1.SchemeGroupVersion.String(),
+				Kind:       v1beta1.ApplicationKind,
+				Name:       appName,
+				Controller: &isController,
+				UID:        "test-uid-same",
+			},
+		})
+		Expect(k8sClient.Create(ctx, defWithSameOwner)).Should(Succeed())
+		defer func() {
+			Expect(k8sClient.Delete(ctx, defWithSameOwner)).Should(Succeed())
+		}()
+
+		By("Checking a mix of definitions for conflicts")
+		defs := []*unstructured.Unstructured{
+			nonExistingDef,
+			defWithNoOwner,
+			defWithOtherOwner,
+			defWithSameOwner,
+		}
+
+		conflicts, err := checkConflictDefs(ctx, k8sClient, defs, appName)
+		Expect(err).Should(BeNil())
+		Expect(len(conflicts)).Should(Equal(2))
+		Expect(conflicts).Should(HaveKey(defWithNoOwner.GetName()))
+		Expect(conflicts[defWithNoOwner.GetName()]).Should(ContainSubstring("already exist and not belong to any addon"))
+		Expect(conflicts).Should(HaveKey(defWithOtherOwner.GetName()))
+		Expect(conflicts[defWithOtherOwner.GetName()]).Should(ContainSubstring("already exist in other"))
 	})
 })
 
@@ -123,7 +220,95 @@ func TestMerge2Map(t *testing.T) {
 	merge2DefMap(compDefAnnotation, "my-comp1,my-comp2", res)
 	merge2DefMap(traitDefAnnotation, "my-trait1,my-trait2", res)
 	merge2DefMap(workflowStepDefAnnotation, "my-wfStep1,my-wfStep2", res)
-	assert.Equal(t, 6, len(res))
+	merge2DefMap(policyDefAnnotation, "my-policy1", res)
+	merge2DefMap(sourceDefAnnotation, "my-source1,my-source2", res)
+	assert.Equal(t, 9, len(res))
+	assert.True(t, res["addon-source-my-source1"])
+	assert.True(t, res["addon-source-my-source2"])
+}
+
+// An Application binding a source the addon installed keeps the addon in use.
+func TestCheckAddonHasBeenUsedBySource(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	user := &v1beta1.Application{
+		ObjectMeta: metav1.ObjectMeta{Name: "reader", Namespace: "default"},
+		Spec:       v1beta1.ApplicationSpec{Sources: []v1beta1.ApplicationSource{{Name: "cfg", Type: "my-source"}}},
+	}
+	other := &v1beta1.Application{
+		ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "default"},
+		Spec:       v1beta1.ApplicationSpec{Sources: []v1beta1.ApplicationSource{{Name: "cfg", Type: "elsewhere"}}},
+	}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(user, other).Build()
+	addonApp := v1beta1.Application{ObjectMeta: metav1.ObjectMeta{
+		Name: "addon-my-addon", Namespace: velatypes.DefaultKubeVelaNS,
+		Annotations: map[string]string{sourceDefAnnotation: "my-source"},
+	}}
+	used, err := checkAddonHasBeenUsed(context.Background(), cli, "my-addon", addonApp, nil)
+	require.NoError(t, err)
+	require.Len(t, used, 1)
+	assert.Equal(t, "reader", used[0].Name)
+}
+
+func TestPassDefInAppAnnotationRecordsEveryKind(t *testing.T) {
+	kinds := map[string]string{
+		v1beta1.ComponentDefinitionKind:    compDefAnnotation,
+		v1beta1.TraitDefinitionKind:        traitDefAnnotation,
+		v1beta1.WorkflowStepDefinitionKind: workflowStepDefAnnotation,
+		v1beta1.PolicyDefinitionKind:       policyDefAnnotation,
+		v1beta1.SourceDefinitionKind:       sourceDefAnnotation,
+	}
+	var defs []*unstructured.Unstructured
+	for kind := range kinds {
+		for _, name := range []string{"a", "b"} {
+			u := &unstructured.Unstructured{}
+			u.SetAPIVersion(v1beta1.SchemeGroupVersion.String())
+			u.SetKind(kind)
+			u.SetName(kind + "-" + name)
+			defs = append(defs, u)
+		}
+	}
+	app := &v1beta1.Application{}
+	assert.NoError(t, passDefInAppAnnotation(defs, app))
+	for kind, annotation := range kinds {
+		assert.Equal(t, kind+"-a,"+kind+"-b", app.GetAnnotations()[annotation], kind)
+	}
+}
+
+func TestPassDefInAppAnnotationRefusesUnknownKind(t *testing.T) {
+	u := &unstructured.Unstructured{}
+	u.SetAPIVersion(v1beta1.SchemeGroupVersion.String())
+	u.SetKind(v1beta1.WorkloadDefinitionKind)
+	u.SetName("my-workload")
+	err := passDefInAppAnnotation([]*unstructured.Unstructured{u}, &v1beta1.Application{})
+	assert.ErrorContains(t, err, "cannot handle definition types WorkloadDefinition, name my-workload")
+}
+
+func TestAddonDefsFromObjects(t *testing.T) {
+	var objs []*unstructured.Unstructured
+	for kind, name := range map[string]string{
+		v1beta1.ComponentDefinitionKind:    "my-comp",
+		v1beta1.TraitDefinitionKind:        "my-trait",
+		v1beta1.WorkflowStepDefinitionKind: "my-step",
+		v1beta1.PolicyDefinitionKind:       "my-policy",
+		v1beta1.SourceDefinitionKind:       "my-source",
+		v1beta1.WorkloadDefinitionKind:     "my-workload",
+	} {
+		u := &unstructured.Unstructured{}
+		u.SetAPIVersion(v1beta1.SchemeGroupVersion.String())
+		u.SetKind(kind)
+		u.SetName(name)
+		objs = append(objs, u)
+	}
+	defs := map[string]bool{}
+	addonDefsFromObjects(objs, defs)
+	assert.Equal(t, map[string]bool{
+		"addon-comp-my-comp":     true,
+		"addon-trait-my-trait":   true,
+		"addon-wfStep-my-step":   true,
+		"addon-policy-my-policy": true,
+		"addon-source-my-source": true,
+	}, defs)
 }
 
 func TestUsingAddonInfo(t *testing.T) {
@@ -387,10 +572,10 @@ func TestCheckAddonPackageValid(t *testing.T) {
 		err:      fmt.Errorf("the addon package doesn't have `metadata.yaml`"),
 	}, {
 		testCase: Meta{Version: "v1.4.0"},
-		err:      fmt.Errorf("`matadata.yaml` must define the name of addon"),
+		err:      fmt.Errorf("`metadata.yaml` must define the name of addon"),
 	}, {
 		testCase: Meta{Name: "test-addon"},
-		err:      fmt.Errorf("`matadata.yaml` must define the version of addon"),
+		err:      fmt.Errorf("`metadata.yaml` must define the version of addon"),
 	}, {
 		testCase: Meta{Name: "test-addon", Version: "1.4.5"},
 		err:      nil,
@@ -400,6 +585,90 @@ func TestCheckAddonPackageValid(t *testing.T) {
 		err := validateAddonPackage(&InstallPackage{Meta: testCase.testCase})
 		assert.Equal(t, reflect.DeepEqual(err, testCase.err), true)
 	}
+}
+
+func TestIsRegistryFuncs(t *testing.T) {
+	t.Run("IsLocalRegistry", func(t *testing.T) {
+		assert.True(t, IsLocalRegistry(Registry{Name: "local"}))
+		assert.False(t, IsLocalRegistry(Registry{Name: "KubeVela"}))
+	})
+	t.Run("IsVersionRegistry", func(t *testing.T) {
+		assert.True(t, IsVersionRegistry(Registry{Helm: &HelmSource{}}))
+		assert.False(t, IsVersionRegistry(Registry{Git: &GitAddonSource{}}))
+		assert.False(t, IsVersionRegistry(Registry{}))
+	})
+}
+
+func TestInstallOptions(t *testing.T) {
+	t.Run("SkipValidateVersion", func(t *testing.T) {
+		installer := &Installer{}
+		SkipValidateVersion(installer)
+		assert.True(t, installer.skipVersionValidate)
+	})
+	t.Run("DryRunAddon", func(t *testing.T) {
+		installer := &Installer{}
+		DryRunAddon(installer)
+		assert.True(t, installer.dryRun)
+	})
+	t.Run("OverrideDefinitions", func(t *testing.T) {
+		installer := &Installer{}
+		OverrideDefinitions(installer)
+		assert.True(t, installer.overrideDefs)
+	})
+}
+
+func TestProduceDefConflictError(t *testing.T) {
+	t.Run("no conflicts", func(t *testing.T) {
+		err := produceDefConflictError(map[string]string{})
+		assert.NoError(t, err)
+	})
+	t.Run("with conflicts", func(t *testing.T) {
+		conflicts := map[string]string{
+			"def1": "error message 1",
+			"def2": "error message 2",
+		}
+		err := produceDefConflictError(conflicts)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "error message 1")
+		assert.Contains(t, err.Error(), "error message 2")
+		assert.Contains(t, err.Error(), "--override-definitions")
+	})
+}
+
+func TestGenerateChartMetadata(t *testing.T) {
+	addonDir := t.TempDir()
+
+	// Corrected YAML content with no leading whitespace
+	metaFileContent := `name: my-addon
+version: 1.2.3
+description: my addon description
+icon: http://my-icon.com
+url: http://my-home.com
+tags:
+  - tag1
+  - tag2
+system:
+  vela: ">=1.5.0"
+  kubernetes: "1.20.0"
+`
+	err := os.WriteFile(filepath.Join(addonDir, MetadataFileName), []byte(metaFileContent), 0644)
+	assert.NoError(t, err)
+
+	chartMeta, err := generateChartMetadata(addonDir)
+	assert.NoError(t, err)
+	assert.NotNil(t, chartMeta)
+
+	assert.Equal(t, "my-addon", chartMeta.Name)
+	assert.Equal(t, "1.2.3", chartMeta.Version)
+	assert.Equal(t, "my addon description", chartMeta.Description)
+	assert.Equal(t, "library", chartMeta.Type)
+	assert.Equal(t, chart.APIVersionV2, chartMeta.APIVersion)
+	assert.Equal(t, "http://my-icon.com", chartMeta.Icon)
+	assert.Equal(t, "http://my-home.com", chartMeta.Home)
+	assert.Equal(t, []string{"tag1", "tag2"}, chartMeta.Keywords)
+	assert.Equal(t, ">=1.5.0", chartMeta.Annotations[velaSystemRequirement])
+	assert.Equal(t, "1.20.0", chartMeta.Annotations[kubernetesSystemRequirement])
+	assert.Equal(t, "my-addon", chartMeta.Annotations[addonSystemRequirement])
 }
 
 const (
@@ -439,6 +708,7 @@ metadata:
     addon.oam.dev/traitDefinitions: "my-trait"
     addon.oam.dev/workflowStepDefinitions: "my-wfstep"
     addon.oam.dev/policyDefinitions: "my-policy"
+    addon.oam.dev/sourceDefinitions: "my-source"
   name: addon-myaddon
   namespace: vela-system
 spec:
@@ -501,6 +771,21 @@ spec:
   policies:
     - type: my-policy
       name: topology
+`
+	testApp5Yaml = `
+apiVersion: core.oam.dev/v1beta1
+kind: Application
+metadata:
+  name: app-5
+  namespace: test-ns
+spec:
+  components:
+    - name: podinfo
+      type: webservice
+
+  sources:
+    - name: settings
+      type: my-source
 `
 
 	registryCmYaml = `

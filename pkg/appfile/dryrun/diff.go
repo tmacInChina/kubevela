@@ -29,13 +29,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
-	workflowv1alpha1 "github.com/kubevela/workflow/api/v1alpha1"
+	wfTypesv1alpha1 "github.com/kubevela/pkg/apis/oam/v1alpha1"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/common"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/appfile"
+	"github.com/oam-dev/kubevela/pkg/cue/cuex/providers/helm"
 	"github.com/oam-dev/kubevela/pkg/oam"
 	oamutil "github.com/oam-dev/kubevela/pkg/oam/util"
 )
@@ -123,8 +124,7 @@ func (l *LiveDiffOption) RenderlessDiff(ctx context.Context, base, comparor Live
 			af, err = l.Parser.GenerateAppFileFromApp(ctx, obj.Application)
 		case obj.ApplicationRevision != nil:
 			app = obj.ApplicationRevision.Spec.Application.DeepCopy()
-			ctx = context.WithValue(ctx, oamutil.AppDefinitionNamespace, app.Namespace)
-			af, err = l.Parser.GenerateAppFileFromRevision(obj.ApplicationRevision)
+			af, err = replayRevision(ctx, l.Parser, obj.ApplicationRevision)
 		default:
 			err = errors.Errorf("either application or application revision should be set for LiveDiffObject")
 		}
@@ -249,7 +249,7 @@ func (l *LiveDiffOption) Diff(ctx context.Context, app *v1beta1.Application, app
 	}
 
 	// old refers to the living app revision
-	oldManifest, err := generateManifestFromAppRevision(l.Parser, appRevision)
+	oldManifest, err := generateManifestFromAppRevision(ctx, l.Parser, appRevision)
 	if err != nil {
 		return nil, errors.WithMessagef(err, "cannot generate diff manifest for AppRevision %q", appRevision.Name)
 	}
@@ -489,12 +489,25 @@ func generateManifest(app *v1beta1.Application, comps []*types.ComponentManifest
 	return r, nil
 }
 
+// replayRevision parses an AppRevision, resolving definitions in the namespace the revision
+// belongs to: an older revision's embedded Application may carry no namespace of its own.
+func replayRevision(ctx context.Context, parser *appfile.Parser, appRevision *v1beta1.ApplicationRevision) (*appfile.Appfile, error) {
+	ctx = context.WithValue(ctx, oamutil.AppDefinitionNamespace, appRevision.Namespace)
+	return parser.GenerateAppFileFromRevision(ctx, appRevision)
+}
+
 // generateManifestFromAppRevision generates manifest from an AppRevision
-func generateManifestFromAppRevision(parser *appfile.Parser, appRevision *v1beta1.ApplicationRevision) (*manifest, error) {
-	af, err := parser.GenerateAppFileFromRevision(appRevision)
+func generateManifestFromAppRevision(ctx context.Context, parser *appfile.Parser, appRevision *v1beta1.ApplicationRevision) (*manifest, error) {
+	af, err := replayRevision(ctx, parser, appRevision)
 	if err != nil {
 		return nil, err
 	}
+	if err := validateComponentReads(&appRevision.Spec.Application); err != nil {
+		return nil, err
+	}
+	af.Context = withPlaceholders(af.Context, &appRevision.Spec.Application)
+	// Rendered as the other side of the diff is, client-side, so a chart is not installed.
+	af.Context = helm.WithDryRun(af.Context)
 	comps, err := af.GenerateComponentManifests()
 	if err != nil {
 		return nil, err
@@ -571,7 +584,7 @@ func marshalObject(o client.Object) ([]byte, error) {
 		obj.Status = common.AppStatus{}
 	case *v1alpha1.Policy:
 		obj.SetGroupVersionKind(v1alpha1.PolicyGroupVersionKind)
-	case *workflowv1alpha1.Workflow:
+	case *wfTypesv1alpha1.Workflow:
 		obj.SetGroupVersionKind(v1alpha1.WorkflowGroupVersionKind)
 	}
 	o.SetLabels(clearedLabels(o.GetLabels()))

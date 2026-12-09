@@ -20,6 +20,7 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+	"github.com/oam-dev/kubevela/pkg/crate"
 	"github.com/oam-dev/kubevela/pkg/utils/schema"
 )
 
@@ -29,6 +30,9 @@ type UIData struct {
 
 	APISchema *openapi3.Schema      `json:"schema"`
 	UISchema  []*schema.UIParameter `json:"uiSchema"`
+	// DefaultUISchema is the form generated from the addon's parameter, or
+	// nil where it could not be generated.
+	DefaultUISchema []*schema.UIParameter `json:"defaultUISchema,omitempty"`
 
 	// Detail is README.md in an addon
 	Detail string `json:"detail,omitempty"`
@@ -51,6 +55,9 @@ type InstallPackage struct {
 	Definitions    []ElementFile `json:"definitions"`
 	CUEDefinitions []ElementFile `json:"CUEDefinitions"`
 
+	// GoDefModule contains Go-based definition module info when godef/ folder exists
+	GoDefModule *GoDefModule `json:"goDefModule,omitempty"`
+
 	ConfigTemplates []ElementFile `json:"configTemplates"`
 
 	// YAMLViews and CUEViews are the instances of velaql, they will only in control plane cluster
@@ -67,6 +74,50 @@ type InstallPackage struct {
 	AppTemplate    *v1beta1.Application `json:"appTemplate"`
 	AppCueTemplate ElementFile          `json:"appCueTemplate,omitempty"`
 	Notes          ElementFile          `json:"notes,omitempty"`
+
+	// Imports are the addon's crates/_imports.cue entries: external crates
+	// the addon references, each installed as a type: crate component in
+	// the rendered addon Application. Empty when the addon has no
+	// crates/_imports.cue file.
+	Imports []CrateImport `json:"imports,omitempty"`
+
+	// InlineCrates are crates developed directly inside the addon's own
+	// crates/<name>/ directories and parsed from the addon's own
+	// bundled files -- no registry, no fetch.
+	// Empty when the addon has no inline crates.
+	InlineCrates []*crate.Crate `json:"inlineCrates,omitempty"`
+
+	// Plan is what this enable installs, set once the arguments are planned.
+	Plan *Plan `json:"-"`
+
+	// PreviousVersion is the version the addon's most recent version change
+	// came from, read from the installed addon Application; empty on a fresh
+	// install.
+	PreviousVersion string `json:"-"`
+
+	// Namespace is the namespace the addon installs into; empty is
+	// types.DefaultKubeVelaNS.
+	Namespace string `json:"-"`
+
+	// Hub is the hub the addon renders against; nil when it is not read or
+	// could not be.
+	Hub *HubContext `json:"-"`
+
+	// PreviousParameters and PreviousScenarios are the parameters and
+	// scenarios the addon's most recent parameter change came from; nil on a
+	// fresh install.
+	PreviousParameters map[string]any  `json:"-"`
+	PreviousScenarios  map[string]bool `json:"-"`
+}
+
+// HubContext is the hub as an addon's templates see it: the cluster's and
+// vela-core's versions as context.cluster.kubernetesVersion and velaVersion,
+// and vela-core's feature gates as context.system.featureGates. Each is
+// empty when unknown.
+type HubContext struct {
+	KubernetesVersion string          `json:"kubernetesVersion,omitempty"`
+	VelaVersion       string          `json:"velaVersion,omitempty"`
+	FeatureGates      map[string]bool `json:"featureGates,omitempty"`
 }
 
 // WholeAddonPackage contains all infos of an addon
@@ -74,6 +125,9 @@ type WholeAddonPackage struct {
 	InstallPackage
 
 	APISchema *openapi3.Schema `json:"schema"`
+	// DefaultUISchema is the form generated from the addon's parameter, or
+	// nil where it could not be generated.
+	DefaultUISchema []*schema.UIParameter `json:"defaultUISchema,omitempty"`
 
 	// Detail is README.md in an addon
 	Detail            string   `json:"detail,omitempty"`
@@ -98,6 +152,8 @@ type Meta struct {
 	SystemRequirements *SystemRequirements `json:"system,omitempty"`
 	// Annotations used for addon maintainers to add their own description or extensions to metadata.
 	Annotations map[string]string `json:"annotations,omitempty"`
+	// Conditions are read from metadata.cue, never from metadata.yaml.
+	Conditions *Conditions `json:"conditions,omitempty"`
 }
 
 // DeployTo defines where the addon to deploy to
@@ -124,4 +180,22 @@ type ElementFile struct {
 type SystemRequirements struct {
 	VelaVersion       string `json:"vela,omitempty"`
 	KubernetesVersion string `json:"kubernetes,omitempty"`
+	// FeatureGates are the vela-core feature gates the addon needs on.
+	FeatureGates []string `json:"featureGates,omitempty"`
+}
+
+// GoDefModule contains information about a Go-based definition module in an addon
+type GoDefModule struct {
+	// Path is the path to the godef/ directory
+	Path string `json:"path"`
+	// ModuleYAML is the contents of the module.yaml file
+	ModuleYAML string `json:"moduleYAML,omitempty"`
+	// GoFiles contains the Go source files
+	GoFiles []ElementFile `json:"goFiles,omitempty"`
+	// GoMod is the go.mod file content
+	GoMod string `json:"goMod,omitempty"`
+	// GoSum is the go.sum file content
+	GoSum string `json:"goSum,omitempty"`
+	// CompiledDefinitions contains the compiled CUE definitions from Go sources
+	CompiledDefinitions []ElementFile `json:"compiledDefinitions,omitempty"`
 }
